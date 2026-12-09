@@ -44,6 +44,27 @@ const isPendingStatus = (estado) => [
   'pendiente de revisión', 'pendiente', 'pendiente_de_aprobacion', 'pendiente de aprobación'
 ].includes((estado || '').toLowerCase().trim());
 
+const PROVIDER_NAMES_BY_RUT = {
+  '893969004': 'Vitel S.A.',
+  '833969004': 'Vitel S.A. (RUT OCR)',
+  '797484709': 'Electricidad Guzmán',
+  '96792430K': 'Sodimac S.A.',
+  '891339003': 'Casa Royal / Prov.',
+  '76219192K': 'Prov. Luminarias',
+  '781316903': 'Prov. Materiales',
+  '788855508': 'Prov. Insumos PC'
+};
+
+const normRutKey = (rut) => String(rut || '').replace(/[^0-9kK]/g, '').toUpperCase();
+const getProviderDisplayName = (rut) => PROVIDER_NAMES_BY_RUT[normRutKey(rut)] || '';
+const extractNcFolio = (descripcion) => {
+  const txt = String(descripcion || '');
+  const m1 = txt.match(/\[NC N°\s*([^\]]+)\]/i);
+  if (m1) return m1[1].trim();
+  const m2 = txt.match(/(?:nota de cr[eé]dito|NC)\s*[:\-°#]?\s*(\d{3,10})/i);
+  return m2 ? m2[1].trim() : null;
+};
+
 const isValidExpense = (expense) => !isRejectedOrVoid(expense.estado)
   && !['Saldo Inicial', 'Ingreso de Dinero', 'Nota de Crédito'].includes(expense.tipo_transaccion);
 
@@ -940,6 +961,8 @@ function App() {
     let pendienteAprobacionNC = 0;
     const ncVendorMap = {};
     const linkedInvoicesSet = new Set();
+    const ncsByInvoice = {};
+    const invoicesByDoc = {};
 
     // 3 & 4. Liquidación de Sueldo vs Bandeja Sin Respaldo (Decisión Gerencia)
     let fondosSinRespaldoTotal = 0;
@@ -991,8 +1014,16 @@ function App() {
       }
       // Notas de Crédito (Caja 2 — simetría entre Aprobadas y Pendientes + desglose por RUT)
       else if (exp.tipo_transaccion === 'Nota de Crédito') {
-        if (exp.factura_asociada) {
-          linkedInvoicesSet.add(String(exp.factura_asociada).replace(/\s+/g, '').replace(/^0+/, '').toUpperCase());
+        const refNorm = String(exp.factura_asociada || '').replace(/\s+/g, '').replace(/^0+/, '').toUpperCase();
+        if (refNorm) {
+          linkedInvoicesSet.add(refNorm);
+          if (!ncsByInvoice[refNorm]) ncsByInvoice[refNorm] = [];
+          ncsByInvoice[refNorm].push({
+            id: exp.id,
+            folio: extractNcFolio(exp.descripcion),
+            monto,
+            link_drive: exp.link_drive || ''
+          });
         }
         ncVendorMap[vendorKey] = (ncVendorMap[vendorKey] || 0) + monto;
         if (isAppr) {
@@ -1004,6 +1035,17 @@ function App() {
       }
       // Gastos Operativos / Boletas / Facturas / Sin Respaldo
       else {
+        if (exp.tipo_transaccion === 'Factura' && exp.factura_asociada) {
+          const docNorm = String(exp.factura_asociada).replace(/\s+/g, '').replace(/^0+/, '').toUpperCase();
+          if (docNorm && !invoicesByDoc[docNorm]) {
+            invoicesByDoc[docNorm] = {
+              id: exp.id,
+              doc: exp.factura_asociada,
+              monto,
+              link_drive: exp.link_drive || ''
+            };
+          }
+        }
         if (isAppr) {
           totalGastadoEmpresa += monto;
           ivaAcumulado += iva;
@@ -1064,11 +1106,13 @@ function App() {
       }
     });
 
-    // Fórmulas v3.0 (5 Máscaras KPI — Cero doble conteo):
+    // Fórmulas v3.1 (5 Máscaras KPI — Tarjeta 1 incluye Sin Respaldo Pendientes hasta resolución de Gerencia):
     const totalGastadoCaja = gastosAprobadosCaja + pendienteAprobacionCaja;
     const totalARendir = totalAsignadoCaja - gastosAprobadosCaja;
-    const saldoPorRendir = totalARendir - pendienteAprobacionCaja;
-    const pctAvanceCaja = totalGastadoCaja > 0 ? Math.round((gastosAprobadosCaja / totalGastadoCaja) * 100) : 100;
+    const pendienteGlobal = pendienteAprobacionCaja + fondosSinRespaldoPendiente;
+    const totalDesembolsadoGlobal = totalGastadoCaja + fondosSinRespaldoPendiente;
+    const saldoPorRendir = totalARendir - pendienteGlobal;
+    const pctAvanceCaja = totalDesembolsadoGlobal > 0 ? Math.round((gastosAprobadosCaja / totalDesembolsadoGlobal) * 100) : 100;
 
     // CAJA 2 (Casa Comercial — saldo superior solo Aprobados, proyectado incluye ambos pendientes):
     const totalCasaComercial = notasCreditoAprobadas - gastosAprobadosNC;
@@ -1090,6 +1134,8 @@ function App() {
       totalAsignadoCaja,
       gastosAprobadosCaja,
       totalGastadoCaja,
+      totalDesembolsadoGlobal,
+      pendienteGlobal,
       totalARendir,
       pendienteAprobacionCaja,
       saldoPorRendir,
@@ -1107,6 +1153,8 @@ function App() {
       liquidacionItems,
       sinRespaldoPendienteItems,
       linkedInvoicesSet,
+      ncsByInvoice,
+      invoicesByDoc,
       totalGastadoEmpresa,
       ivaAcumulado,
       totalMontoFiltered,
@@ -1949,7 +1997,7 @@ function App() {
                         ${finanzas.saldoPorRendir.toLocaleString('es-CL')}
                       </p>
                       <p className="text-[10px] text-slate-400 mt-0.5">
-                        {finanzas.saldoPorRendir < 0 ? 'Saldo a favor del usuario (por reembolsar)' : 'Saldo disponible en efectivo'}
+                        {finanzas.saldoPorRendir < 0 ? 'Saldo a favor del usuario (Caja + Sin Resp. Pend.)' : 'Saldo disponible en efectivo'}
                       </p>
                     </div>
                     <div className="mt-3 pt-3 border-t border-slate-800 space-y-2 text-[11px]">
@@ -1958,13 +2006,15 @@ function App() {
                         <span className="font-bold text-white">${finanzas.totalAsignadoCaja.toLocaleString('es-CL')}</span>
                       </div>
                       <div className="flex justify-between text-slate-300">
-                        <span>Gastado Caja:</span>
-                        <span className="font-bold text-sky-300">${finanzas.totalGastadoCaja.toLocaleString('es-CL')}</span>
+                        <span>Desembolso Total:</span>
+                        <span className="font-bold text-sky-300">${finanzas.totalDesembolsadoGlobal.toLocaleString('es-CL')}</span>
                       </div>
                       <div>
-                        <div className="flex justify-between text-[10px] font-bold mb-1">
-                          <span className="text-emerald-400">Aprob. {finanzas.pctAvanceCaja}%</span>
-                          <span className="text-amber-400">Pend. {100 - finanzas.pctAvanceCaja}%</span>
+                        <div className="flex justify-between text-[10px] font-bold mb-1 gap-1">
+                          <span className="text-emerald-400">Aprob: ${finanzas.gastosAprobadosCaja.toLocaleString('es-CL')} ({finanzas.pctAvanceCaja}%)</span>
+                        </div>
+                        <div className="flex justify-between text-[10px] font-bold mb-1 gap-1">
+                          <span className="text-amber-400">Pend: ${finanzas.pendienteGlobal.toLocaleString('es-CL')} ({100 - finanzas.pctAvanceCaja}%)</span>
                         </div>
                         <div className="w-full h-1.5 bg-slate-700 rounded-full overflow-hidden flex">
                           <div className="bg-emerald-400 h-full" style={{ width: `${finanzas.pctAvanceCaja}%` }} />
@@ -2014,14 +2064,19 @@ function App() {
                     </div>
                     <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5 max-h-24 overflow-y-auto text-[11px]">
                       {finanzas.casaComercialByVendor.length > 0 ? (
-                        finanzas.casaComercialByVendor.slice(0, 4).map(([rut, saldo]) => (
+                        finanzas.casaComercialByVendor.slice(0, 4).map(([rut, saldo]) => {
+                          const provName = getProviderDisplayName(rut);
+                          return (
                           <div key={rut} className="flex justify-between items-center px-2 py-1 bg-sky-50/70 border border-sky-100 rounded-lg">
-                            <span className="font-mono text-[10px] text-slate-600 truncate pr-2">{rut}</span>
+                            <span className="text-[10px] text-slate-700 truncate pr-2 font-semibold" title={rut}>
+                              {provName ? `${provName} (${rut})` : rut}
+                            </span>
                             <span className={`font-black whitespace-nowrap ${saldo < 0 ? 'text-rose-600' : 'text-sky-800'}`}>
                               ${Math.round(saldo).toLocaleString('es-CL')}
                             </span>
                           </div>
-                        ))
+                          );
+                        })
                       ) : (
                         <div className="px-2.5 py-1.5 bg-emerald-50 border border-emerald-100 rounded-lg text-emerald-700 font-bold text-center">
                           Billetera cuadrada ($0)
@@ -2074,9 +2129,14 @@ function App() {
                     </div>
                   </div>
 
-                  {/* MÁSCARA 5 (ÁMBAR PASTEL): FONDOS SIN RESPALDO — DECISIÓN GERENCIA */}
-                  <div className="bg-amber-50/80 rounded-2xl border border-amber-200 shadow-sm p-5 flex flex-col justify-between">
-                    <div>
+                  {/* MÁSCARA 5 (ÁMBAR PASTEL): FONDOS SIN RESPALDO — FILTRO RÁPIDO PARA GERENCIA */}
+                  <button
+                    type="button"
+                    onClick={() => setFilterTipo(filterTipo === 'Sin Respaldo' ? '' : 'Sin Respaldo')}
+                    className={`text-left bg-amber-50/80 hover:bg-amber-100/80 rounded-2xl border shadow-sm p-5 flex flex-col justify-between transition-all ${filterTipo === 'Sin Respaldo' ? 'border-amber-500 ring-2 ring-amber-400/40' : 'border-amber-200'}`}
+                    title="Clic para filtrar los gastos Sin Respaldo en la tabla inferior"
+                  >
+                    <div className="w-full">
                       <div className="flex items-center justify-between gap-2 mb-2">
                         <span className="text-[10px] font-black text-amber-900 uppercase tracking-wider">5. Sin Respaldo (Gerencia)</span>
                         <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
@@ -2084,41 +2144,20 @@ function App() {
                       <p className="text-2xl font-black text-amber-950 tracking-tight">
                         ${finanzas.fondosSinRespaldoPendiente.toLocaleString('es-CL')}
                       </p>
-                      <p className="text-[10px] text-amber-700 mt-0.5">
+                      <p className="text-[10px] text-amber-800 font-semibold mt-0.5">
                         {finanzas.sinRespaldoPendienteItems.length} pendiente(s) de definición
                       </p>
                     </div>
-                    <div className="mt-3 pt-3 border-t border-amber-200/80 space-y-1.5 max-h-24 overflow-y-auto text-[10px]">
-                      {finanzas.sinRespaldoPendienteItems.length > 0 ? (
-                        finanzas.sinRespaldoPendienteItems.slice(0, 3).map(item => (
-                          <div key={item.id} className="p-1.5 bg-white/90 border border-amber-200 rounded-lg space-y-1">
-                            <div className="flex justify-between font-bold text-slate-700">
-                              <span className="truncate pr-1">{item.descripcion || item.clasificacion_sin_respaldo || 'Sin Respaldo'}</span>
-                              <span className="text-amber-900 shrink-0">${parseInt(item.monto_total || 0).toLocaleString('es-CL')}</span>
-                            </div>
-                            {isApprover && (
-                              <div className="flex gap-1">
-                                <button
-                                  onClick={() => handleResolveSinRespaldo(item, 'boleta_manual')}
-                                  className="flex-1 py-0.5 px-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded text-[9px] font-bold"
-                                >
-                                  + Boleta Manual
-                                </button>
-                                <button
-                                  onClick={() => handleResolveSinRespaldo(item, 'liquidacion')}
-                                  className="flex-1 py-0.5 px-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[9px] font-bold"
-                                >
-                                  A Liquidación
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        ))
-                      ) : (
-                        <p className="text-amber-800/70 text-center py-1 font-medium">Bandeja al día</p>
-                      )}
+                    <div className="w-full mt-3 pt-3 border-t border-amber-200/80 text-[10px] space-y-1">
+                      <div className="flex items-center justify-between text-amber-900 font-bold">
+                        <span>{filterTipo === 'Sin Respaldo' ? 'Filtro activo en tabla' : 'Clic para filtrar en tabla'}</span>
+                        <span>{filterTipo === 'Sin Respaldo' ? '✕ Quitar' : '→ Ver filas'}</span>
+                      </div>
+                      <p className="text-[9px] text-amber-700 leading-tight">
+                        Resuelve por fila: <strong>+ Boleta Manual</strong> o <strong>A Liquidación</strong>.
+                      </p>
                     </div>
-                  </div>
+                  </button>
                 </div>
 
                 {/* Cost Center Stats - History */}
@@ -2277,19 +2316,32 @@ function App() {
                           {filteredExpenses.map((exp) => {
                             const normDoc = String(exp.factura_asociada || '').replace(/\s+/g, '').replace(/^0+/, '').toUpperCase();
                             const isNC = exp.tipo_transaccion === 'Nota de Crédito';
-                            const hasLinkedNC = exp.tipo_transaccion === 'Factura' && normDoc && finanzas.linkedInvoicesSet.has(normDoc);
-                            const ncFolioMatch = String(exp.descripcion || '').match(/\[NC N°\s*([^\]]+)\]/i);
+                            const isIngreso = exp.tipo_transaccion === 'Ingreso de Dinero' || exp.tipo_transaccion === 'Saldo Inicial';
+                            const isSinResp = exp.tipo_transaccion === 'Sin Respaldo' || exp.tipo_transaccion === 'Gasto Sin Respaldo' || exp.origen_fondos === 'Cuentas por Recuperar';
+                            const linkedNCs = (!isNC && normDoc) ? (finanzas.ncsByInvoice[normDoc] || []) : [];
+                            const linkedOriginInv = (isNC && normDoc) ? finanzas.invoicesByDoc[normDoc] : null;
+                            const hasLinkedNC = exp.tipo_transaccion === 'Factura' && linkedNCs.length > 0;
+                            const ncFolio = isNC ? extractNcFolio(exp.descripcion) : null;
+                            const totalLinkedNC = linkedNCs.reduce((acc, item) => acc + (item.monto || 0), 0);
+                            const saldoVigenteSii = hasLinkedNC ? Math.max(0, (parseFloat(exp.monto_total) || 0) - totalLinkedNC) : null;
                             const rowBgClass = isNC
                               ? 'bg-sky-50/70 hover:bg-sky-100/60'
                               : hasLinkedNC
                               ? 'bg-orange-50/70 hover:bg-orange-100/60'
                               : 'bg-white hover:bg-slate-50/60';
-                            const respBadgeClass = exp.origen_fondos === 'Casa Comercial'
+                            const originLabel = isIngreso
+                              ? (exp.tipo_transaccion === 'Saldo Inicial' ? 'Saldo Inicial' : 'Ingreso Bancario')
+                              : isNC
+                              ? 'Casa Comercial'
+                              : isSinResp
+                              ? 'Sin Respaldo'
+                              : (exp.origen_fondos || 'Caja Principal');
+                            const respBadgeClass = (isNC || exp.origen_fondos === 'Casa Comercial')
                               ? 'bg-sky-50 text-sky-700 border-sky-200'
                               : exp.origen_fondos === 'Fondos Mixtos'
                               ? 'bg-purple-50 text-purple-700 border-purple-200'
-                              : exp.origen_fondos === 'Cuentas por Recuperar'
-                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                              : isSinResp
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
                               : 'bg-emerald-50 text-emerald-700 border-emerald-200';
                             return (
                             <tr key={exp.id} className={`group transition-colors ${rowBgClass}`}>
@@ -2317,24 +2369,29 @@ function App() {
                               )}
                               <td className="p-4">
                                 <div className="flex flex-col gap-1 items-start">
-                                  {ncFolioMatch && (
+                                  {ncFolio && (
                                     <span className="text-[11px] font-mono font-bold text-sky-800 bg-sky-100 px-2 py-0.5 rounded">
-                                      NC N° {ncFolioMatch[1]}
+                                      NC N° {ncFolio}
                                     </span>
                                   )}
                                   <span className="text-xs font-mono text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
                                     {exp.factura_asociada ? (isNC ? `Ref. Fact: ${exp.factura_asociada}` : `N° Doc: ${exp.factura_asociada}`) : '-'}
                                   </span>
                                   {hasLinkedNC && (
-                                    <span className="text-[10px] font-bold text-orange-700 bg-orange-100 px-1.5 py-0.5 rounded">
-                                      Con NC asociada
-                                    </span>
+                                    <>
+                                      <span className="text-[10px] font-bold text-orange-800 bg-orange-100 px-1.5 py-0.5 rounded">
+                                        Con {linkedNCs.map(n => n.folio ? `NC ${n.folio}` : 'NC').join(', ')}
+                                      </span>
+                                      <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded">
+                                        Vigente: ${Math.round(saldoVigenteSii).toLocaleString('es-CL')}
+                                      </span>
+                                    </>
                                   )}
                                 </div>
                               </td>
                               <td className="p-4">
                                 <p className="text-sm font-semibold text-slate-700">{exp.rut_proveedor || '-'}</p>
-                                <p className="text-xs text-slate-400 mt-0.5">{exp.centro_costo}</p>
+                                <p className="text-xs text-slate-400 mt-0.5">{getProviderDisplayName(exp.rut_proveedor) ? `${getProviderDisplayName(exp.rut_proveedor)} · ${exp.centro_costo}` : exp.centro_costo}</p>
                               </td>
                               <td className="p-4 text-center">
                                 <span className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${
@@ -2350,24 +2407,46 @@ function App() {
                                 <div>${parseInt(exp.monto_total || 0).toLocaleString('es-CL')}</div>
                                 {exp.origen_fondos === 'Fondos Mixtos' && (
                                   <div className="text-[10px] font-semibold text-purple-700 mt-0.5 whitespace-nowrap">
-                                    Caja: ${parseInt(exp.monto_caja || 0).toLocaleString('es-CL')} · NC: ${parseInt(exp.monto_nc || 0).toLocaleString('es-CL')}
+                                    Caja: ${parseInt(exp.monto_caja || 0).toLocaleString('es-CL')} · Casa Com.: ${parseInt(exp.monto_nc || 0).toLocaleString('es-CL')}
                                   </div>
                                 )}
                               </td>
                               <td className="p-4 text-center">
                                 <div className="flex flex-col items-center gap-1">
-                                  {exp.link_drive ? (
-                                    <a href={exp.link_drive} target="_blank" rel="noreferrer" className={`inline-flex p-2 rounded-lg transition-all border ${respBadgeClass}`} title={`Ver Respaldo (${exp.origen_fondos || 'Caja Principal'})`}>
-                                      <FileText className="h-4 w-4" />
-                                    </a>
-                                  ) : (
-                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${respBadgeClass}`}>Sin arch.</span>
-                                  )}
-                                  <span className="text-[9px] font-bold text-slate-400 truncate max-w-[78px]">{exp.origen_fondos || 'Caja'}</span>
+                                  <div className="flex items-center justify-center gap-1 flex-wrap">
+                                    {exp.link_drive ? (
+                                      <a href={exp.link_drive} target="_blank" rel="noreferrer" className={`inline-flex p-1.5 rounded-lg transition-all border ${respBadgeClass}`} title={`Ver Respaldo Principal (${originLabel})`}>
+                                        <FileText className="h-4 w-4" />
+                                      </a>
+                                    ) : (
+                                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${respBadgeClass}`}>Sin arch.</span>
+                                    )}
+                                    {linkedNCs.filter(n => n.link_drive).map((ncItem, idx) => (
+                                      <a key={ncItem.id || idx} href={ncItem.link_drive} target="_blank" rel="noreferrer" className="inline-flex p-1.5 rounded-lg transition-all border bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100" title={`Ver ${ncItem.folio ? `NC ${ncItem.folio}` : 'Nota de Crédito asociada'}`}>
+                                        <CreditCard className="h-3.5 w-3.5" />
+                                      </a>
+                                    ))}
+                                    {linkedOriginInv?.link_drive && (
+                                      <a href={linkedOriginInv.link_drive} target="_blank" rel="noreferrer" className="inline-flex p-1.5 rounded-lg transition-all border bg-orange-50 text-orange-700 border-orange-200 hover:bg-orange-100" title={`Ver Factura Origen ${linkedOriginInv.doc}`}>
+                                        <FileText className="h-3.5 w-3.5" />
+                                      </a>
+                                    )}
+                                  </div>
+                                  <span className="text-[9px] font-bold text-slate-500 truncate max-w-[92px]">{originLabel}</span>
                                 </div>
                               </td>
                               <td className="p-4 text-right">
-                                <div className="flex items-center justify-end gap-1.5">
+                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                  {isApprover && isSinResp && isPendingStatus(exp.estado) && (
+                                    <>
+                                      <button onClick={() => handleResolveSinRespaldo(exp, 'boleta_manual')} className="px-2 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded text-[10px] font-bold whitespace-nowrap" title="Pasar a Caja Principal como Boleta Manual">
+                                        + Boleta
+                                      </button>
+                                      <button onClick={() => handleResolveSinRespaldo(exp, 'liquidacion')} className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold whitespace-nowrap" title="Asignar a Liquidación de Sueldo">
+                                        A Liq.
+                                      </button>
+                                    </>
+                                  )}
                                   {isApprover && (exp.estado === 'Pendiente' || exp.estado === 'Pendiente de Revisión') && (
                                     <>
                                       <button onClick={() => handleUpdateStatus(exp.id, 'Aprobado')} className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-all" title="Aprobar Rendición">
@@ -2422,14 +2501,30 @@ function App() {
                   </div>
                 </div>
 
-                {/* Right Column: Donut Chart Widget */}
-                <div className="lg:col-span-1 space-y-6">
+                {/* Right Column: Donut Chart & Complete Color Legend */}
+                <div className="lg:col-span-1 space-y-4">
                   <StatusDonutChart 
                     pending={finanzas.countPendiente} 
                     approved={finanzas.countAprobado} 
                     rejected={finanzas.countRechazado} 
                     voided={finanzas.countAnulado} 
                   />
+                  <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3 text-[11px]">
+                    <p className="font-black text-slate-700 uppercase tracking-wider text-[10px]">Leyenda de Colores</p>
+                    <div className="space-y-1.5">
+                      <p className="font-bold text-slate-500 text-[10px] uppercase">Filas de Tabla</p>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-orange-100 border border-orange-300 shrink-0"></span><span>Factura con NC asociada</span></div>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-sky-100 border border-sky-300 shrink-0"></span><span>Nota de Crédito (NC)</span></div>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-white border border-slate-300 shrink-0"></span><span>Documento ordinario</span></div>
+                    </div>
+                    <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                      <p className="font-bold text-slate-500 text-[10px] uppercase">Origen en Celda RESP.</p>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-emerald-100 border border-emerald-300 shrink-0"></span><span>Caja Principal / Ingreso</span></div>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-sky-100 border border-sky-300 shrink-0"></span><span>Casa Comercial (NC)</span></div>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-purple-100 border border-purple-300 shrink-0"></span><span>Fondos Mixtos</span></div>
+                      <div className="flex items-center gap-2"><span className="w-3 h-3 rounded bg-amber-100 border border-amber-300 shrink-0"></span><span>Sin Respaldo</span></div>
+                    </div>
+                  </div>
                 </div>
               </div>
 
