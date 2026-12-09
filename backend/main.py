@@ -26,7 +26,7 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".pdf"}
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "application/pdf", "application/x-pdf", "application/octet-stream"}
 
-from accounting import VALID_STATUSES, as_db_number, calculate_vat, normalize_ledger
+from accounting import VALID_STATUSES, as_db_number, calculate_vat, is_duplicate_document, normalize_ledger
 from security import (
     ADMIN_EMAILS,
     AuthenticatedUser,
@@ -131,8 +131,8 @@ app.add_middleware(
 def health_check():
     return {
         "status": "ok",
-        "app": "DealFlow Gastos Backend v2.4.0",
-        "version": "2.4.0",
+        "app": "DealFlow Gastos Backend v3.0.0",
+        "version": "3.0.0",
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
@@ -464,6 +464,31 @@ async def save_receipt(
         dept = data.departamento or "General"
         cost_center = data.centro_costo or "General"
 
+        # Validación anti-duplicados por RUT Proveedor + N° Documento + Tipo (v2.5)
+        if data.tipo_transaccion in {"Factura", "Boleta", "Nota de Crédito"} and data.rut_proveedor and data.factura_asociada:
+            existing_resp = supabase.table("transacciones").select(
+                "id,rut_proveedor,factura_asociada,tipo_transaccion,estado,fecha_boleta,monto_total"
+            ).eq("tipo_transaccion", data.tipo_transaccion).execute()
+            dup = is_duplicate_document(
+                existing_resp.data or [],
+                data.rut_proveedor,
+                data.factura_asociada,
+                data.tipo_transaccion,
+                exclude_id=receipt_id,
+            )
+            if dup:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Documento duplicado detectado: ya existe un registro activo "
+                        f"({dup.get('tipo_transaccion')} N° {dup.get('factura_asociada')} de RUT {dup.get('rut_proveedor')}, "
+                        f"estado: {dup.get('estado')}). Si fue pagado con caja y nota de crédito, usa 'Fondos Mixtos' en un solo registro."
+                    ),
+                )
+
+        # Inyecciones de fondos (Ingreso de Dinero / Saldo Inicial) no deben inflar el estado Pendiente
+        initial_estado = "Aprobado" if data.tipo_transaccion in {"Ingreso de Dinero", "Saldo Inicial"} else "Pendiente de Revisión"
+
         # Guardar en Supabase (CRM)
         supabase_data = {
             "id": receipt_id,
@@ -482,7 +507,7 @@ async def save_receipt(
             "monto_caja": as_db_number(final_monto_caja),
             "monto_nc": as_db_number(final_monto_nc),
             "clasificacion_sin_respaldo": data.clasificacion_sin_respaldo,
-            "estado": "Pendiente de Revisión",
+            "estado": initial_estado,
             "factura_asociada": data.factura_asociada,
             "comentarios_revisor": None,
             "descripcion": data.descripcion

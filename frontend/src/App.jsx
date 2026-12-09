@@ -264,6 +264,7 @@ function App() {
   const [clasificacionSinRespaldo, setClasificacionSinRespaldo] = useState('');
   const [capitalEntregado, setCapitalEntregado] = useState(0);
   const [facturaAsociada, setFacturaAsociada] = useState('');
+  const [numeroNotaCredito, setNumeroNotaCredito] = useState('');
   const [descripcion, setDescripcion] = useState('');
   const [file, setFile] = useState(null);
   const [manualFile, setManualFile] = useState(null);
@@ -285,6 +286,9 @@ function App() {
   const [filterUser, setFilterUser] = useState("");
   const [filterEstado, setFilterEstado] = useState("");
   const [filterTipo, setFilterTipo] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [isDragging, setIsDragging] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
   
   // Edit States
   const [editingExpense, setEditingExpense] = useState(null);
@@ -361,6 +365,7 @@ function App() {
           transactionType,
           origenFondos,
           facturaAsociada,
+          numeroNotaCredito,
           department,
           costCenter,
           montoCaja,
@@ -371,7 +376,7 @@ function App() {
         console.error("Error guardando borrador", e);
       }
     }
-  }, [reviewData, transactionType, origenFondos, facturaAsociada, department, costCenter, montoCaja, montoNC]);
+  }, [reviewData, transactionType, origenFondos, facturaAsociada, numeroNotaCredito, department, costCenter, montoCaja, montoNC]);
 
   const restoreDraft = () => {
     if (draftInfo?.reviewData) {
@@ -379,6 +384,7 @@ function App() {
       if (draftInfo.transactionType) setTransactionType(draftInfo.transactionType);
       if (draftInfo.origenFondos) setOrigenFondos(draftInfo.origenFondos);
       if (draftInfo.facturaAsociada) setFacturaAsociada(draftInfo.facturaAsociada);
+      if (draftInfo.numeroNotaCredito) setNumeroNotaCredito(draftInfo.numeroNotaCredito);
       if (draftInfo.department) setDepartment(draftInfo.department);
       if (draftInfo.costCenter) setCostCenter(draftInfo.costCenter);
       if (draftInfo.montoCaja) setMontoCaja(draftInfo.montoCaja);
@@ -425,6 +431,73 @@ function App() {
     if (e.target.files && e.target.files[0]) {
       setFile(e.target.files[0]);
       setError(null);
+    }
+  };
+
+  const handleDropFile = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const dropped = e.dataTransfer?.files?.[0];
+    if (dropped) {
+      setFile(dropped);
+      setError(null);
+    }
+  };
+
+  const parseLiqTag = (comentarios) => {
+    const m = String(comentarios || '').match(/\[LIQ:(\d{4}-\d{2})\|(POR PAGAR|PAGADO)\]/i);
+    if (!m) return null;
+    return { mes: m[1], estado: m[2].toUpperCase() };
+  };
+
+  const handleResolveSinRespaldo = async (exp, action) => {
+    if (!isApprover) return;
+    try {
+      let payload = {
+        departamento: exp.departamento || 'General',
+        centro_costo: exp.centro_costo || 'General',
+        rut_proveedor: exp.rut_proveedor || '',
+        fecha_boleta: exp.fecha_boleta || '',
+        monto_total: parseFloat(exp.monto_total || 0),
+        tipo_transaccion: exp.tipo_transaccion || 'Sin Respaldo',
+        origen_fondos: exp.origen_fondos || 'Cuentas por Recuperar',
+        monto_caja: parseFloat(exp.monto_caja || 0),
+        monto_nc: parseFloat(exp.monto_nc || 0),
+        clasificacion_sin_respaldo: exp.clasificacion_sin_respaldo || '',
+        estado: 'Aprobado',
+        factura_asociada: exp.factura_asociada || '',
+        comentarios_revisor: exp.comentarios_revisor || '',
+        descripcion: exp.descripcion || '',
+        link_drive: exp.link_drive || '',
+      };
+
+      if (action === 'boleta_manual') {
+        payload.tipo_transaccion = 'Boleta';
+        payload.origen_fondos = 'Caja Principal';
+        payload.monto_caja = payload.monto_total;
+        payload.monto_nc = 0;
+        payload.comentarios_revisor = `${payload.comentarios_revisor ? payload.comentarios_revisor + ' | ' : ''}[Boleta Manual aprobada por Gerencia]`;
+      } else if (action === 'liquidacion') {
+        const defaultMes = new Date().toISOString().slice(0, 7);
+        const mes = window.prompt('Ingresa el mes de liquidación de sueldo (formato AAAA-MM):', defaultMes);
+        if (!mes) return;
+        const cleanPrev = (payload.comentarios_revisor || '').replace(/\[LIQ:[^\]]+\]/gi, '').trim();
+        payload.origen_fondos = 'Cuentas por Recuperar';
+        payload.monto_caja = 0;
+        payload.monto_nc = 0;
+        payload.comentarios_revisor = `[LIQ:${mes.trim()}|POR PAGAR]${cleanPrev ? ' ' + cleanPrev : ''}`;
+      } else if (action === 'marcar_pagado') {
+        const currentTag = parseLiqTag(exp.comentarios_revisor);
+        const mes = currentTag?.mes || new Date().toISOString().slice(0, 7);
+        const cleanPrev = (payload.comentarios_revisor || '').replace(/\[LIQ:[^\]]+\]/gi, '').trim();
+        payload.comentarios_revisor = `[LIQ:${mes}|PAGADO]${cleanPrev ? ' ' + cleanPrev : ''}`;
+      }
+
+      await api.put(`/expense/${exp.id}`, payload, authConfig());
+      fetchHistory();
+    } catch (err) {
+      showError("Error al actualizar", extractErrorMessage(err, "No se pudo actualizar el registro."));
     }
   };
 
@@ -502,6 +575,14 @@ function App() {
         }
       }
 
+      let finalDescripcion = descripcion;
+      if (transactionType === 'Nota de Crédito' && numeroNotaCredito.trim()) {
+        const ncTag = `[NC N° ${numeroNotaCredito.trim()}]`;
+        if (!finalDescripcion.includes(ncTag)) {
+          finalDescripcion = finalDescripcion.trim() ? `${ncTag} ${finalDescripcion.trim()}` : ncTag;
+        }
+      }
+
       const payload = { 
         id: reviewData.id || undefined,
         usuario_nombre: user?.name || reviewData.usuario_nombre,
@@ -521,7 +602,7 @@ function App() {
         monto_nc: montoNC ? parseFloat(montoNC) : 0,
         clasificacion_sin_respaldo: clasificacionSinRespaldo,
         factura_asociada: facturaAsociada, 
-        descripcion: descripcion 
+        descripcion: finalDescripcion 
       };
       const response = await api.post('/save-receipt', payload, authConfig());
       if (response.data.success) {
@@ -562,6 +643,7 @@ function App() {
     setTransactionType(null);
     setOrigenFondos('');
     setFacturaAsociada('');
+    setNumeroNotaCredito('');
     setDescripcion('');
     localStorage.removeItem('df_active_draft');
     setHasDraft(false);
@@ -821,31 +903,52 @@ function App() {
   const uniqueEstados = [...new Set(expenses.map(exp => exp.estado || 'Pendiente de Revisión'))].filter(Boolean).sort();
   const uniqueTipos = [...new Set(expenses.map(exp => exp.tipo_transaccion || 'Boleta'))].filter(Boolean).sort();
 
-  const filteredExpenses = useMemo(() => expenses.filter(exp => {
-    const matchDept = filterDept ? exp.departamento === filterDept : true;
-    const matchCC = filterCostCenter ? exp.centro_costo === filterCostCenter : true;
-    const matchUser = filterUser ? exp.usuario_nombre === filterUser : true;
-    const matchEstado = filterEstado ? (exp.estado || 'Pendiente de Revisión') === filterEstado : true;
-    const matchTipo = filterTipo ? (exp.tipo_transaccion || 'Boleta') === filterTipo : true;
-    return matchDept && matchCC && matchUser && matchEstado && matchTipo;
-  }), [expenses, filterDept, filterCostCenter, filterUser, filterEstado, filterTipo]);
+  const filteredExpenses = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return expenses.filter(exp => {
+      const matchDept = filterDept ? exp.departamento === filterDept : true;
+      const matchCC = filterCostCenter ? exp.centro_costo === filterCostCenter : true;
+      const matchUser = filterUser ? exp.usuario_nombre === filterUser : true;
+      const matchEstado = filterEstado ? (exp.estado || 'Pendiente de Revisión') === filterEstado : true;
+      const matchTipo = filterTipo ? (exp.tipo_transaccion || 'Boleta') === filterTipo : true;
+      const matchSearch = !q || [
+        exp.rut_proveedor,
+        exp.factura_asociada,
+        exp.descripcion,
+        exp.centro_costo,
+        exp.usuario_nombre,
+        exp.tipo_transaccion,
+        exp.origen_fondos,
+        exp.comentarios_revisor,
+        String(exp.monto_total || '')
+      ].some(val => String(val || '').toLowerCase().includes(q));
+      return matchDept && matchCC && matchUser && matchEstado && matchTipo && matchSearch;
+    });
+  }, [expenses, filterDept, filterCostCenter, filterUser, filterEstado, filterTipo, searchQuery]);
 
-  // KPIs Financieros Segregados DealFlow v2.4 (3 Cajas Contables + Ciclo de Aprobación de Finanzas)
+  // KPIs Financieros Segregados DealFlow v3.0 (5 Máscaras KPI + KAME ERP + Desglose Proveedor NC)
   const finanzas = useMemo(() => {
     // 1. Caja 1: Fondo Principal (Liquidez Bancaria)
     let totalAsignadoCaja = activeTab === 'admin' ? 0 : capitalEntregado;
     let gastosAprobadosCaja = 0;
     let pendienteAprobacionCaja = 0;
 
-    // 2. Caja 2: Casa Comercial (Notas de Crédito)
-    let totalNotasCredito = 0;
+    // 2. Caja 2: Casa Comercial (Notas de Crédito + Desglose por Proveedor)
+    let notasCreditoAprobadas = 0;
+    let notasCreditoPendientes = 0;
     let gastosAprobadosNC = 0;
     let pendienteAprobacionNC = 0;
+    const ncVendorMap = {};
+    const linkedInvoicesSet = new Set();
 
-    // 3. Caja 3: Por Recuperar por Liquidación (Gastos Sin Respaldo / Nómina)
+    // 3 & 4. Liquidación de Sueldo vs Bandeja Sin Respaldo (Decisión Gerencia)
     let fondosSinRespaldoTotal = 0;
     let fondosSinRespaldoPendiente = 0;
     let fondosSinRespaldoAprobado = 0;
+    let liquidacionPorPagar = 0;
+    let liquidacionPagado = 0;
+    const sinRespaldoPendienteItems = [];
+    const liquidacionItems = [];
 
     // Métricas Globales / Admin
     let totalGastadoEmpresa = 0;
@@ -868,12 +971,14 @@ function App() {
       const isPend = isPendingStatus(exp.estado);
       const isRej = estadoNorm === 'rechazado' || estadoNorm === 'rechazada';
       const isVoid = estadoNorm === 'anulado' || estadoNorm === 'anulada';
+      const isFondoInjection = exp.tipo_transaccion === 'Saldo Inicial' || exp.tipo_transaccion === 'Ingreso de Dinero';
+      const vendorKey = (exp.rut_proveedor || 'Sin RUT').trim();
 
-      // Conteo para gráfico de estados
-      if (isAppr) countAprobado++;
-      else if (isPend) countPendiente++;
-      else if (isRej) countRechazado++;
+      // Conteo para gráfico de estados (Inyecciones de fondos no distorsionan pendientes)
+      if (isRej) countRechazado++;
       else if (isVoid) countAnulado++;
+      else if (isFondoInjection || isAppr) countAprobado++;
+      else if (isPend) countPendiente++;
 
       totalMontoFiltered += monto;
 
@@ -881,13 +986,21 @@ function App() {
       if (isRejectedOrVoid(exp.estado)) return;
 
       // Inyecciones de Fondos / Saldos Iniciales (Caja 1)
-      if (exp.tipo_transaccion === 'Saldo Inicial' || exp.tipo_transaccion === 'Ingreso de Dinero') {
+      if (isFondoInjection) {
         totalAsignadoCaja += monto;
       }
-      // Notas de Crédito (Caja 2)
+      // Notas de Crédito (Caja 2 — simetría entre Aprobadas y Pendientes + desglose por RUT)
       else if (exp.tipo_transaccion === 'Nota de Crédito') {
-        totalNotasCredito += monto;
-        if (isAppr) ivaAcumulado += iva;
+        if (exp.factura_asociada) {
+          linkedInvoicesSet.add(String(exp.factura_asociada).replace(/\s+/g, '').replace(/^0+/, '').toUpperCase());
+        }
+        ncVendorMap[vendorKey] = (ncVendorMap[vendorKey] || 0) + monto;
+        if (isAppr) {
+          notasCreditoAprobadas += monto;
+          ivaAcumulado += iva;
+        } else if (isPend) {
+          notasCreditoPendientes += monto;
+        }
       }
       // Gastos Operativos / Boletas / Facturas / Sin Respaldo
       else {
@@ -896,52 +1009,75 @@ function App() {
           ivaAcumulado += iva;
         }
 
-        // Determinar cómo se financia este gasto (Caja vs NC)
-        let deducirCaja = 0;
-        let deducirNC = 0;
+        const isSinRespaldo =
+          exp.tipo_transaccion === 'Gasto Sin Respaldo' ||
+          exp.tipo_transaccion === 'Sin Respaldo' ||
+          exp.origen_fondos === 'Cuentas por Recuperar';
 
-        if (exp.origen_fondos === 'Fondos Mixtos') {
-          deducirCaja = mCaja;
-          deducirNC = mNC;
-        } else if (exp.origen_fondos === 'Casa Comercial') {
-          deducirNC = monto;
-        } else {
-          deducirCaja = monto;
-        }
-
-        // Impacto en Caja 1 (Fondo Principal)
-        if (isAppr) {
-          gastosAprobadosCaja += deducirCaja;
-        } else if (isPend) {
-          pendienteAprobacionCaja += deducirCaja;
-        }
-
-        // Impacto en Caja 2 (Casa Comercial)
-        if (isAppr) {
-          gastosAprobadosNC += deducirNC;
-        } else if (isPend) {
-          pendienteAprobacionNC += deducirNC;
-        }
-
-        // Caja 3: Por Recuperar por Liquidación (Gastos Sin Respaldo)
-        if (exp.tipo_transaccion === 'Gasto Sin Respaldo' || exp.tipo_transaccion === 'Sin Respaldo' || exp.origen_fondos === 'Cuentas por Recuperar') {
+        if (isSinRespaldo) {
+          // Separación v3.0: Pendientes van a Bandeja Gerencia (Máscara 5), Aprobados van a Liquidación (Máscara 4)
           fondosSinRespaldoTotal += monto;
-          if (isPend) fondosSinRespaldoPendiente += monto;
-          if (isAppr) fondosSinRespaldoAprobado += monto;
+          const liqTag = parseLiqTag(exp.comentarios_revisor);
+          if (isAppr || liqTag) {
+            fondosSinRespaldoAprobado += monto;
+            const estadoLiq = liqTag?.estado || 'POR PAGAR';
+            const mesLiq = liqTag?.mes || (exp.fecha_boleta || exp.fecha_captura || '').slice(0, 7) || 'Sin mes';
+            if (estadoLiq === 'PAGADO') liquidacionPagado += monto;
+            else liquidacionPorPagar += monto;
+            liquidacionItems.push({ ...exp, _mesLiq: mesLiq, _estadoLiq: estadoLiq });
+          } else {
+            fondosSinRespaldoPendiente += monto;
+            sinRespaldoPendienteItems.push(exp);
+          }
+        } else {
+          // Determinar cómo se financia este gasto (Caja 1 vs Caja 2)
+          let deducirCaja = 0;
+          let deducirNC = 0;
+
+          if (exp.origen_fondos === 'Fondos Mixtos') {
+            deducirCaja = mCaja;
+            deducirNC = mNC;
+          } else if (exp.origen_fondos === 'Casa Comercial') {
+            deducirNC = monto;
+          } else {
+            deducirCaja = monto;
+          }
+
+          if (deducirNC > 0) {
+            ncVendorMap[vendorKey] = (ncVendorMap[vendorKey] || 0) - deducirNC;
+          }
+
+          // Impacto en Caja 1 (Fondo Principal)
+          if (isAppr) {
+            gastosAprobadosCaja += deducirCaja;
+          } else if (isPend) {
+            pendienteAprobacionCaja += deducirCaja;
+          }
+
+          // Impacto en Caja 2 (Casa Comercial)
+          if (isAppr) {
+            gastosAprobadosNC += deducirNC;
+          } else if (isPend) {
+            pendienteAprobacionNC += deducirNC;
+          }
         }
       }
     });
 
-    // Fórmulas v2.4:
-    // CAJA 1:
+    // Fórmulas v3.0 (5 Máscaras KPI — Cero doble conteo):
+    const totalGastadoCaja = gastosAprobadosCaja + pendienteAprobacionCaja;
     const totalARendir = totalAsignadoCaja - gastosAprobadosCaja;
     const saldoPorRendir = totalARendir - pendienteAprobacionCaja;
+    const pctAvanceCaja = totalGastadoCaja > 0 ? Math.round((gastosAprobadosCaja / totalGastadoCaja) * 100) : 100;
 
-    // CAJA 2:
-    const totalCasaComercial = totalNotasCredito - gastosAprobadosNC;
-    const saldoEnCasaComercial = totalCasaComercial - pendienteAprobacionNC;
+    // CAJA 2 (Casa Comercial — saldo superior solo Aprobados, proyectado incluye ambos pendientes):
+    const totalCasaComercial = notasCreditoAprobadas - gastosAprobadosNC;
+    const saldoEnCasaComercial = totalCasaComercial + notasCreditoPendientes - pendienteAprobacionNC;
+    const casaComercialByVendor = Object.entries(ncVendorMap)
+      .filter(([, saldo]) => Math.abs(saldo) > 0.5)
+      .sort((a, b) => b[1] - a[1]);
 
-    // CAJA 3:
+    // CAJA 3/4/5:
     const porRecuperarLiquidacion = fondosSinRespaldoTotal;
 
     const totalRegistros = countPendiente + countAprobado + countRechazado + countAnulado;
@@ -951,15 +1087,26 @@ function App() {
     const pctAnulado = totalRegistros > 0 ? Math.max(0, 100 - (pctPendiente + pctAprobado + pctRechazado)) : 0;
 
     return {
+      totalAsignadoCaja,
+      gastosAprobadosCaja,
+      totalGastadoCaja,
       totalARendir,
       pendienteAprobacionCaja,
       saldoPorRendir,
+      pctAvanceCaja,
       totalCasaComercial,
       saldoEnCasaComercial,
+      notasCreditoPendientes,
       pendienteAprobacionNC,
+      casaComercialByVendor,
       porRecuperarLiquidacion,
       fondosSinRespaldoPendiente,
       fondosSinRespaldoAprobado,
+      liquidacionPorPagar,
+      liquidacionPagado,
+      liquidacionItems,
+      sinRespaldoPendienteItems,
+      linkedInvoicesSet,
       totalGastadoEmpresa,
       ivaAcumulado,
       totalMontoFiltered,
@@ -1023,7 +1170,7 @@ function App() {
               <div className="flex flex-col">
                 <div className="flex items-center gap-2">
                   <h1 className="text-[17px] font-bold text-[#1e293b] tracking-tight leading-none">DealFlow Gastos</h1>
-                  <span className="bg-[#f1f5f9] text-[#64748b] text-[10px] font-bold px-1.5 py-0.5 rounded leading-none">v2.4</span>
+                  <span className="bg-[#0f172a] text-[#38bdf8] text-[10px] font-bold px-1.5 py-0.5 rounded leading-none">v3.0</span>
                 </div>
                 <p className="text-[10px] uppercase tracking-widest text-[#94a3b8] font-bold mt-1 leading-none">Plataforma de Rendiciones</p>
               </div>
@@ -1041,6 +1188,15 @@ function App() {
                   <div className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" /> Servidor conectado
                 </div>
               )}
+
+              <button
+                onClick={() => setShowGuide(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 rounded-lg text-xs font-bold transition-colors"
+                title="Abrir Instructivo de Uso y Lógica Matemática v3.0"
+              >
+                <HelpCircle className="h-4 w-4" />
+                <span className="hidden sm:inline">Ver Instructivo</span>
+              </button>
 
               <div className="hidden sm:flex items-center gap-3 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
                 <img src="/logo.png" alt="E-Voltage" className="object-contain shrink-0 h-6" />
@@ -1249,11 +1405,17 @@ function App() {
                         )}
                         {transactionType === 'Nota de Crédito' && (
                           <div>
-                            <label className="block text-xs font-bold text-slate-500 mb-1 uppercase text-purple-600">Factura Asociada</label>
-                            <input type="text" value={facturaAsociada} onChange={(e) => setFacturaAsociada(e.target.value)} className="w-full bg-purple-50 border border-purple-200 rounded-lg px-3 py-2 text-sm font-bold" />
+                            <label className="block text-xs font-bold text-purple-600 mb-1 uppercase">N° Nota de Crédito *</label>
+                            <input type="text" value={numeroNotaCredito} onChange={(e) => setNumeroNotaCredito(e.target.value)} placeholder="Obligatorio (Ej: 94070)" className={`w-full bg-purple-50 border ${!numeroNotaCredito.trim() ? 'border-rose-400' : 'border-purple-200'} rounded-lg px-3 py-2 text-sm font-bold`} />
                           </div>
                         )}
                       </div>
+                      {transactionType === 'Nota de Crédito' && (
+                        <div>
+                          <label className="block text-xs font-bold text-purple-600 mb-1 uppercase">Factura Asociada *</label>
+                          <input type="text" value={facturaAsociada} onChange={(e) => setFacturaAsociada(e.target.value)} placeholder="Ej: 1558175" className="w-full bg-purple-50 border border-purple-200 rounded-lg px-3 py-2 text-sm font-bold" />
+                        </div>
+                      )}
 
                       {transactionType === 'Factura' && (
                         <div className="mt-2">
@@ -1409,7 +1571,7 @@ function App() {
                       disabled={
                         isSaving || 
                         (transactionType === 'Factura' && !reviewData.rut_proveedor?.trim()) ||
-                        (transactionType === 'Nota de Crédito' && !facturaAsociada.trim()) || 
+                        (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim())) || 
                         (transactionType === 'Sin Respaldo' && (!clasificacionSinRespaldo || !descripcion.trim())) ||
                         (origenFondos === 'Fondos Mixtos' && (
                           !montoCaja || !montoNC || 
@@ -1419,7 +1581,7 @@ function App() {
                       className={`mt-8 w-full py-4 rounded-xl font-bold flex items-center justify-center gap-3 text-lg ${
                         isSaving || 
                         (transactionType === 'Factura' && !reviewData.rut_proveedor?.trim()) ||
-                        (transactionType === 'Nota de Crédito' && !facturaAsociada.trim()) || 
+                        (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim())) || 
                         (transactionType === 'Sin Respaldo' && (!clasificacionSinRespaldo || !descripcion.trim())) ||
                         (origenFondos === 'Fondos Mixtos' && (
                           !montoCaja || !montoNC || 
@@ -1486,15 +1648,27 @@ function App() {
                   </div>
 
                   {transactionType === 'Nota de Crédito' && (
-                    <div className="w-full mb-6">
-                      <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider text-purple-600">N° Factura Asociada (Obligatorio)</label>
-                      <input 
-                        type="text"
-                        value={facturaAsociada}
-                        onChange={(e) => setFacturaAsociada(e.target.value)}
-                        placeholder="Ej: 123456"
-                        className="w-full bg-purple-50 border border-purple-200 rounded-lg px-4 py-2.5 outline-none focus:ring-2 focus:ring-purple-500/20 text-sm font-bold"
-                      />
+                    <div className="space-y-4 mb-6">
+                      <div className="w-full">
+                        <label className="block text-xs font-bold text-purple-600 mb-2 uppercase tracking-wider">N° Nota de Crédito (Obligatorio)</label>
+                        <input 
+                          type="text"
+                          value={numeroNotaCredito}
+                          onChange={(e) => setNumeroNotaCredito(e.target.value)}
+                          placeholder="Ej: 94070"
+                          className="w-full bg-purple-50 border border-purple-200 rounded-lg px-4 py-2.5 outline-none focus:ring-2 focus:ring-purple-500/20 text-sm font-bold"
+                        />
+                      </div>
+                      <div className="w-full">
+                        <label className="block text-xs font-bold text-purple-600 mb-2 uppercase tracking-wider">N° Factura Asociada (Obligatorio)</label>
+                        <input 
+                          type="text"
+                          value={facturaAsociada}
+                          onChange={(e) => setFacturaAsociada(e.target.value)}
+                          placeholder="Ej: 123456"
+                          className="w-full bg-purple-50 border border-purple-200 rounded-lg px-4 py-2.5 outline-none focus:ring-2 focus:ring-purple-500/20 text-sm font-bold"
+                        />
+                      </div>
                     </div>
                   )}
 
@@ -1514,19 +1688,25 @@ function App() {
                     </div>
                   )}
 
-                  <label className={`upload-area w-full h-48 border-2 border-dashed rounded-2xl flex flex-col items-center justify-center cursor-pointer transition-all ${file ? 'border-[#38bdf8] bg-sky-50' : 'border-slate-300 hover:bg-slate-50'} ${isProcessing ? 'pulse-animation' : ''}`}>
+                  <label
+                    onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDropFile}
+                    className={`upload-area w-full h-48 border-2 border-dashed rounded-2xl flex flex-col items-center justify-center cursor-pointer transition-all ${isDragging ? 'border-amber-500 bg-amber-50 scale-[1.01]' : file ? 'border-[#38bdf8] bg-sky-50' : 'border-slate-300 hover:bg-slate-50'} ${isProcessing ? 'pulse-animation' : ''}`}
+                  >
                     {file ? (
                       <>
                         <CheckCircle className="h-12 w-12 text-[#38bdf8] mb-3" />
                         <span className="text-sm font-medium text-slate-700">{file.name}</span>
-                        <span className="text-xs text-slate-400 mt-1">Archivo seleccionado</span>
+                        <span className="text-xs text-slate-400 mt-1">Archivo seleccionado (puedes soltar otro para reemplazar)</span>
                       </>
                     ) : (
                       <>
                         <div className="h-16 w-16 bg-slate-100 rounded-full flex items-center justify-center mb-4">
                           <Camera className="h-8 w-8 text-slate-400" />
                         </div>
-                        <span className="text-sm font-medium text-slate-500">Toca para abrir cámara o galería</span>
+                        <span className="text-sm font-semibold text-slate-600">Arrastra y suelta aquí tu boleta o PDF</span>
+                        <span className="text-xs text-slate-400 mt-1">o toca para abrir cámara / carpeta</span>
                       </>
                     )}
                     <input 
@@ -1562,16 +1742,16 @@ function App() {
                           link_drive: ''
                         });
                      }} 
-                     disabled={(['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos) || (transactionType === 'Nota de Crédito' && !facturaAsociada.trim())}
-                     className={`w-full mt-3 py-2 font-medium text-sm transition-colors ${((['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos) || (transactionType === 'Nota de Crédito' && !facturaAsociada.trim())) ? 'text-slate-300 cursor-not-allowed' : 'text-slate-500 hover:text-slate-800'}`}>
+                     disabled={(['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos) || (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim()))}
+                     className={`w-full mt-3 py-2 font-medium text-sm transition-colors ${((['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos) || (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim()))) ? 'text-slate-300 cursor-not-allowed' : 'text-slate-500 hover:text-slate-800'}`}>
                         Continuar sin adjuntar comprobante &rarr;
                      </button>
                   )}
 
                   <button 
                     onClick={handleUpload}
-                    disabled={!file || isProcessing || (transactionType === 'Nota de Crédito' && !facturaAsociada.trim()) || (['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos)}
-                    className={`mt-6 w-full py-4 rounded-xl font-bold flex items-center justify-center gap-3 text-lg ${(!file || (transactionType === 'Nota de Crédito' && !facturaAsociada.trim()) || (['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos)) ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-amber-500 hover:bg-amber-600 text-white rounded-lg transition-colors shadow-sm font-bold tracking-wide'}`}
+                    disabled={!file || isProcessing || (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim())) || (['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos)}
+                    className={`mt-6 w-full py-4 rounded-xl font-bold flex items-center justify-center gap-3 text-lg ${(!file || (transactionType === 'Nota de Crédito' && (!facturaAsociada.trim() || !numeroNotaCredito.trim())) || (['Boleta', 'Factura', 'Sin Respaldo'].includes(transactionType) && !origenFondos)) ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-amber-500 hover:bg-amber-600 text-white rounded-lg transition-colors shadow-sm font-bold tracking-wide'}`}
                   >
                     {isProcessing ? (
                       <><RefreshCcw className="h-6 w-6 animate-spin" /> Procesando...</>
@@ -1754,92 +1934,189 @@ function App() {
                 </div>
                 </>
               ) : (
-                /* 3 CAJAS CONTABLES DEALFLOW v2.4 (MOCKUP JORGE SALAS) */
+                /* 5 MÁSCARAS KPI OPERATIVAS DEALFLOW v3.0 (KAME ERP + CERO DOBLE CONTEO) */
                 <>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  
-                  {/* CAJA 1: TOTAL A RENDIR (FONDO PRINCIPAL) */}
-                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between hover:shadow-md transition-shadow">
-                    <div className="flex items-start justify-between gap-3 mb-3">
-                      <div className="flex items-center gap-3">
-                        <div className="h-11 w-11 bg-amber-50 border border-amber-200 text-amber-600 rounded-xl flex items-center justify-center shrink-0">
-                          <Wallet className="h-6 w-6" />
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+
+                  {/* MÁSCARA 1 (TARJETA MADRE): FONDOS POR RENDIR GLOBAL */}
+                  <div className="bg-[#0f172a] text-white rounded-2xl border border-slate-800 shadow-md p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] font-black text-sky-400 uppercase tracking-widest">1. Fondos por Rendir Global</span>
+                        <Wallet className="h-4 w-4 text-sky-400 shrink-0" />
+                      </div>
+                      <p className={`text-2xl font-black tracking-tight ${finanzas.saldoPorRendir < 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                        ${finanzas.saldoPorRendir.toLocaleString('es-CL')}
+                      </p>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        {finanzas.saldoPorRendir < 0 ? 'Saldo a favor del usuario (por reembolsar)' : 'Saldo disponible en efectivo'}
+                      </p>
+                    </div>
+                    <div className="mt-3 pt-3 border-t border-slate-800 space-y-2 text-[11px]">
+                      <div className="flex justify-between text-slate-300">
+                        <span>Recibidos:</span>
+                        <span className="font-bold text-white">${finanzas.totalAsignadoCaja.toLocaleString('es-CL')}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-300">
+                        <span>Gastado Caja:</span>
+                        <span className="font-bold text-sky-300">${finanzas.totalGastadoCaja.toLocaleString('es-CL')}</span>
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-[10px] font-bold mb-1">
+                          <span className="text-emerald-400">Aprob. {finanzas.pctAvanceCaja}%</span>
+                          <span className="text-amber-400">Pend. {100 - finanzas.pctAvanceCaja}%</span>
                         </div>
-                        <div>
-                          <p className="text-[11px] font-black text-slate-700 uppercase tracking-wider">Total a Rendir <span className="text-slate-400 font-bold">(Fondo Principal)</span></p>
-                          <p className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight mt-0.5">
-                            ${finanzas.totalARendir.toLocaleString('es-CL')}
-                          </p>
+                        <div className="w-full h-1.5 bg-slate-700 rounded-full overflow-hidden flex">
+                          <div className="bg-emerald-400 h-full" style={{ width: `${finanzas.pctAvanceCaja}%` }} />
+                          <div className="bg-amber-400 h-full" style={{ width: `${100 - finanzas.pctAvanceCaja}%` }} />
                         </div>
                       </div>
                     </div>
+                  </div>
 
-                    <div className="space-y-2 pt-3 border-t border-slate-100">
-                      <div className="flex items-center justify-between px-3 py-2 bg-amber-50/70 border border-amber-200/80 rounded-xl text-xs">
-                        <span className="font-bold text-amber-800 uppercase text-[10px] tracking-wider">Pendiente de Aprobación</span>
+                  {/* MÁSCARA 2: FONDO CAJA PRINCIPAL (KAME ERP) */}
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] font-black text-slate-700 uppercase tracking-wider">2. Fondo Caja Principal</span>
+                        <FileText className="h-4 w-4 text-sky-500 shrink-0" />
+                      </div>
+                      <p className="text-2xl font-black text-slate-900 tracking-tight">
+                        ${finanzas.totalGastadoCaja.toLocaleString('es-CL')}
+                      </p>
+                      <p className="text-[10px] text-slate-400 mt-0.5">Facturas y Boletas (KAME ERP)</p>
+                    </div>
+                    <div className="space-y-1.5 mt-3 pt-3 border-t border-slate-100 text-[11px]">
+                      <div className="flex justify-between px-2.5 py-1.5 bg-emerald-50 border border-emerald-200/70 rounded-lg">
+                        <span className="font-bold text-emerald-800">Aprobado</span>
+                        <span className="font-black text-emerald-900">${finanzas.gastosAprobadosCaja.toLocaleString('es-CL')}</span>
+                      </div>
+                      <div className="flex justify-between px-2.5 py-1.5 bg-amber-50 border border-amber-200/70 rounded-lg">
+                        <span className="font-bold text-amber-800">Pendiente</span>
                         <span className="font-black text-amber-900">${finanzas.pendienteAprobacionCaja.toLocaleString('es-CL')}</span>
                       </div>
-                      <div className="flex items-center justify-between px-3 py-2 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-xs">
-                        <span className="font-bold text-emerald-800 uppercase text-[10px] tracking-wider">Saldo Por Rendir</span>
-                        <span className={`font-black ${finanzas.saldoPorRendir < 0 ? 'text-rose-700' : 'text-emerald-900'}`}>
-                          ${finanzas.saldoPorRendir.toLocaleString('es-CL')}
-                        </span>
-                      </div>
                     </div>
                   </div>
-                  
-                  {/* CAJA 2: CASA COMERCIAL (BILLETERA VIRTUAL DEVOLUCIONES) */}
-                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between hover:shadow-md transition-shadow">
-                    <div className="flex items-start justify-between gap-3 mb-3">
-                      <div className="flex items-center gap-3">
-                        <div className="h-11 w-11 bg-sky-50 border border-sky-200 text-sky-600 rounded-xl flex items-center justify-center shrink-0">
-                          <CreditCard className="h-6 w-6" />
-                        </div>
-                        <div>
-                          <p className="text-[11px] font-black text-slate-700 uppercase tracking-wider">Casa Comercial <span className="text-slate-400 font-bold">(Billetera Virtual Devoluciones)</span></p>
-                          <p className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight mt-0.5">
-                            ${finanzas.totalCasaComercial.toLocaleString('es-CL')}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
 
-                    <div className="space-y-2 pt-3 border-t border-slate-100">
-                      <div className="flex items-center justify-between px-3 py-2 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-xs">
-                        <span className="font-bold text-emerald-800 uppercase text-[10px] tracking-wider">Saldo en Casa Comercial</span>
-                        <span className="font-black text-emerald-900">${finanzas.saldoEnCasaComercial.toLocaleString('es-CL')}</span>
+                  {/* MÁSCARA 3: CASA COMERCIAL (BILLETERA VIRTUAL POR PROVEEDOR) */}
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] font-black text-sky-700 uppercase tracking-wider">3. Casa Comercial</span>
+                        <CreditCard className="h-4 w-4 text-sky-600 shrink-0" />
                       </div>
-                      <div className="flex items-center justify-between px-3 py-2 bg-amber-50/70 border border-amber-200/80 rounded-xl text-xs">
-                        <span className="font-bold text-amber-800 uppercase text-[10px] tracking-wider">Pendiente de Aprobación</span>
-                        <span className="font-black text-amber-900">${finanzas.pendienteAprobacionNC.toLocaleString('es-CL')}</span>
-                      </div>
+                      <p className={`text-2xl font-black tracking-tight ${finanzas.saldoEnCasaComercial < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                        ${finanzas.saldoEnCasaComercial.toLocaleString('es-CL')}
+                      </p>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        Aprobado: ${finanzas.totalCasaComercial.toLocaleString('es-CL')}
+                      </p>
+                    </div>
+                    <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5 max-h-24 overflow-y-auto text-[11px]">
+                      {finanzas.casaComercialByVendor.length > 0 ? (
+                        finanzas.casaComercialByVendor.slice(0, 4).map(([rut, saldo]) => (
+                          <div key={rut} className="flex justify-between items-center px-2 py-1 bg-sky-50/70 border border-sky-100 rounded-lg">
+                            <span className="font-mono text-[10px] text-slate-600 truncate pr-2">{rut}</span>
+                            <span className={`font-black whitespace-nowrap ${saldo < 0 ? 'text-rose-600' : 'text-sky-800'}`}>
+                              ${Math.round(saldo).toLocaleString('es-CL')}
+                            </span>
+                          </div>
+                        ))
+                      ) : (
+                        <div className="px-2.5 py-1.5 bg-emerald-50 border border-emerald-100 rounded-lg text-emerald-700 font-bold text-center">
+                          Billetera cuadrada ($0)
+                        </div>
+                      )}
                     </div>
                   </div>
-                  
-                  {/* CAJA 3: POR RECUPERAR POR LIQUIDACIÓN (GASTOS SIN RESPALDO) */}
-                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between hover:shadow-md transition-shadow">
-                    <div className="flex items-start justify-between gap-3 mb-3">
-                      <div className="flex items-center gap-3">
-                        <div className="h-11 w-11 bg-rose-50 border border-rose-200 text-rose-600 rounded-xl flex items-center justify-center shrink-0">
-                          <Receipt className="h-6 w-6" />
-                        </div>
-                        <div>
-                          <p className="text-[11px] font-black text-slate-700 uppercase tracking-wider">Por Recuperar por Liquidación</p>
-                          <p className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight mt-0.5">
-                            ${finanzas.porRecuperarLiquidacion.toLocaleString('es-CL')}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
 
-                    <div className="space-y-2 pt-3 border-t border-slate-100">
-                      <div className="flex items-center justify-between px-3 py-2 bg-rose-50/70 border border-rose-200/80 rounded-xl text-xs">
-                        <div className="flex flex-col">
-                          <span className="font-bold text-rose-800 uppercase text-[10px] tracking-wider">Fondos Rendidos Sin Respaldo</span>
-                          <span className="text-[9px] text-rose-600 font-medium">(Pendiente de depósito de nómina)</span>
-                        </div>
-                        <span className="font-black text-rose-900">${finanzas.fondosSinRespaldoPendiente.toLocaleString('es-CL')}</span>
+                  {/* MÁSCARA 4: A LIQUIDACIÓN DE SUELDO */}
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] font-black text-emerald-700 uppercase tracking-wider">4. A Liquidación Sueldo</span>
+                        <Receipt className="h-4 w-4 text-emerald-600 shrink-0" />
                       </div>
+                      <p className="text-2xl font-black text-slate-900 tracking-tight">
+                        ${finanzas.liquidacionPorPagar.toLocaleString('es-CL')}
+                      </p>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
+                        Por Pagar · Pagado: ${finanzas.liquidacionPagado.toLocaleString('es-CL')}
+                      </p>
+                    </div>
+                    <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5 max-h-24 overflow-y-auto text-[10px]">
+                      {finanzas.liquidacionItems.length > 0 ? (
+                        finanzas.liquidacionItems.slice(0, 3).map(item => (
+                          <div key={item.id} className="flex items-center justify-between gap-1 px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg">
+                            <div className="truncate">
+                              <span className="font-bold text-slate-700">{item._mesLiq}</span>
+                              <span className={`ml-1.5 px-1.5 py-0.5 rounded font-black text-[9px] ${item._estadoLiq === 'PAGADO' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                                {item._estadoLiq}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="font-black text-slate-800">${parseInt(item.monto_total || 0).toLocaleString('es-CL')}</span>
+                              {isApprover && item._estadoLiq !== 'PAGADO' && (
+                                <button
+                                  onClick={() => handleResolveSinRespaldo(item, 'marcar_pagado')}
+                                  className="px-1.5 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[9px] font-bold"
+                                  title="Marcar pagado en liquidación"
+                                >
+                                  ✓
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="text-slate-400 text-center py-1">Sin montos asignados a nómina</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* MÁSCARA 5 (ÁMBAR PASTEL): FONDOS SIN RESPALDO — DECISIÓN GERENCIA */}
+                  <div className="bg-amber-50/80 rounded-2xl border border-amber-200 shadow-sm p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <span className="text-[10px] font-black text-amber-900 uppercase tracking-wider">5. Sin Respaldo (Gerencia)</span>
+                        <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                      </div>
+                      <p className="text-2xl font-black text-amber-950 tracking-tight">
+                        ${finanzas.fondosSinRespaldoPendiente.toLocaleString('es-CL')}
+                      </p>
+                      <p className="text-[10px] text-amber-700 mt-0.5">
+                        {finanzas.sinRespaldoPendienteItems.length} pendiente(s) de definición
+                      </p>
+                    </div>
+                    <div className="mt-3 pt-3 border-t border-amber-200/80 space-y-1.5 max-h-24 overflow-y-auto text-[10px]">
+                      {finanzas.sinRespaldoPendienteItems.length > 0 ? (
+                        finanzas.sinRespaldoPendienteItems.slice(0, 3).map(item => (
+                          <div key={item.id} className="p-1.5 bg-white/90 border border-amber-200 rounded-lg space-y-1">
+                            <div className="flex justify-between font-bold text-slate-700">
+                              <span className="truncate pr-1">{item.descripcion || item.clasificacion_sin_respaldo || 'Sin Respaldo'}</span>
+                              <span className="text-amber-900 shrink-0">${parseInt(item.monto_total || 0).toLocaleString('es-CL')}</span>
+                            </div>
+                            {isApprover && (
+                              <div className="flex gap-1">
+                                <button
+                                  onClick={() => handleResolveSinRespaldo(item, 'boleta_manual')}
+                                  className="flex-1 py-0.5 px-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded text-[9px] font-bold"
+                                >
+                                  + Boleta Manual
+                                </button>
+                                <button
+                                  onClick={() => handleResolveSinRespaldo(item, 'liquidacion')}
+                                  className="flex-1 py-0.5 px-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[9px] font-bold"
+                                >
+                                  A Liquidación
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        <p className="text-amber-800/70 text-center py-1 font-medium">Bandeja al día</p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1870,13 +2147,28 @@ function App() {
                 {/* Table Container (3 Cols on Desktop) */}
                 <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
                   
-                  {/* Top Bar with Filters */}
-                  <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex flex-col md:flex-row md:items-end justify-between gap-6">
-                    <div>
-                      <h2 className="text-xl font-bold text-slate-800 flex items-center gap-3">
-                        {activeTab === 'admin' ? <><ShieldAlert className="h-5 w-5 text-[#0ea5e9]"/> Auditoría Global</> : <><History className="h-5 w-5 text-slate-400"/> Historial de Rendiciones</>}
-                      </h2>
-                      <p className="text-sm text-slate-500 mt-1">Explora, filtra y edita los gastos registrados.</p>
+                  {/* Top Bar with Search, Legend & Filters */}
+                  <div className="p-6 border-b border-slate-100 bg-slate-50/50 space-y-4">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                      <div>
+                        <h2 className="text-xl font-bold text-slate-800 flex items-center gap-3">
+                          {activeTab === 'admin' ? <><ShieldAlert className="h-5 w-5 text-[#0ea5e9]"/> Auditoría Global</> : <><History className="h-5 w-5 text-slate-400"/> Historial de Rendiciones</>}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] font-semibold text-slate-500">
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-orange-200 border border-orange-400"></span> Factura con NC</span>
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-sky-200 border border-sky-400"></span> Nota de Crédito</span>
+                          <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-white border border-slate-300"></span> Ordinario (origen en RESP.)</span>
+                        </div>
+                      </div>
+                      <div className="w-full md:w-72">
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Buscar por folio, RUT, proveedor, monto..."
+                          className="w-full h-[40px] px-3.5 bg-white border border-slate-300 rounded-lg text-sm outline-none focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500"
+                        />
+                      </div>
                     </div>
                     
                     <div className="flex flex-col sm:flex-row gap-3 flex-wrap">
@@ -1973,7 +2265,7 @@ function App() {
                           <tr className="border-b border-slate-200 bg-slate-50/80 text-slate-600">
                             <th className="p-4 text-xs font-bold uppercase tracking-wider">Transacción / Fecha</th>
                             {activeTab === 'admin' && <th className="p-4 text-xs font-bold uppercase tracking-wider">Usuario / Depto</th>}
-                            <th className="p-4 text-xs font-bold uppercase tracking-wider">N° Documento</th>
+                            <th className="p-4 text-xs font-bold uppercase tracking-wider">N° Doc. / Referencia</th>
                             <th className="p-4 text-xs font-bold uppercase tracking-wider">Proveedor / Proyecto</th>
                             <th className="p-4 text-xs font-bold uppercase tracking-wider text-center">Estado</th>
                             <th className="p-4 text-xs font-bold uppercase tracking-wider text-right">Monto</th>
@@ -1982,8 +2274,25 @@ function App() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {filteredExpenses.map((exp) => (
-                            <tr key={exp.id} className="group hover:bg-slate-50/60 transition-colors">
+                          {filteredExpenses.map((exp) => {
+                            const normDoc = String(exp.factura_asociada || '').replace(/\s+/g, '').replace(/^0+/, '').toUpperCase();
+                            const isNC = exp.tipo_transaccion === 'Nota de Crédito';
+                            const hasLinkedNC = exp.tipo_transaccion === 'Factura' && normDoc && finanzas.linkedInvoicesSet.has(normDoc);
+                            const ncFolioMatch = String(exp.descripcion || '').match(/\[NC N°\s*([^\]]+)\]/i);
+                            const rowBgClass = isNC
+                              ? 'bg-sky-50/70 hover:bg-sky-100/60'
+                              : hasLinkedNC
+                              ? 'bg-orange-50/70 hover:bg-orange-100/60'
+                              : 'bg-white hover:bg-slate-50/60';
+                            const respBadgeClass = exp.origen_fondos === 'Casa Comercial'
+                              ? 'bg-sky-50 text-sky-700 border-sky-200'
+                              : exp.origen_fondos === 'Fondos Mixtos'
+                              ? 'bg-purple-50 text-purple-700 border-purple-200'
+                              : exp.origen_fondos === 'Cuentas por Recuperar'
+                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                            return (
+                            <tr key={exp.id} className={`group transition-colors ${rowBgClass}`}>
                               <td className="p-4">
                                 <div className="flex items-center gap-3">
                                   <div className="h-9 w-9 rounded-lg bg-sky-50 border border-sky-100 text-sky-600 flex items-center justify-center shrink-0">
@@ -2007,9 +2316,21 @@ function App() {
                                 </td>
                               )}
                               <td className="p-4">
-                                <span className="text-xs font-mono text-slate-600 bg-slate-100 px-2 py-1 rounded">
-                                  {exp.factura_asociada ? `N° Doc: ${exp.factura_asociada}` : '-'}
-                                </span>
+                                <div className="flex flex-col gap-1 items-start">
+                                  {ncFolioMatch && (
+                                    <span className="text-[11px] font-mono font-bold text-sky-800 bg-sky-100 px-2 py-0.5 rounded">
+                                      NC N° {ncFolioMatch[1]}
+                                    </span>
+                                  )}
+                                  <span className="text-xs font-mono text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
+                                    {exp.factura_asociada ? (isNC ? `Ref. Fact: ${exp.factura_asociada}` : `N° Doc: ${exp.factura_asociada}`) : '-'}
+                                  </span>
+                                  {hasLinkedNC && (
+                                    <span className="text-[10px] font-bold text-orange-700 bg-orange-100 px-1.5 py-0.5 rounded">
+                                      Con NC asociada
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="p-4">
                                 <p className="text-sm font-semibold text-slate-700">{exp.rut_proveedor || '-'}</p>
@@ -2026,16 +2347,24 @@ function App() {
                                 </span>
                               </td>
                               <td className="p-4 text-sm font-black text-slate-900 text-right">
-                                ${parseInt(exp.monto_total || 0).toLocaleString('es-CL')}
+                                <div>${parseInt(exp.monto_total || 0).toLocaleString('es-CL')}</div>
+                                {exp.origen_fondos === 'Fondos Mixtos' && (
+                                  <div className="text-[10px] font-semibold text-purple-700 mt-0.5 whitespace-nowrap">
+                                    Caja: ${parseInt(exp.monto_caja || 0).toLocaleString('es-CL')} · NC: ${parseInt(exp.monto_nc || 0).toLocaleString('es-CL')}
+                                  </div>
+                                )}
                               </td>
                               <td className="p-4 text-center">
-                                {exp.link_drive ? (
-                                  <a href={exp.link_drive} target="_blank" rel="noreferrer" className="inline-flex p-2 bg-slate-50 text-sky-600 hover:bg-sky-50 rounded-lg transition-all border border-slate-200" title="Ver Respaldo en Drive">
-                                    <FileText className="h-4 w-4" />
-                                  </a>
-                                ) : (
-                                  <span className="text-xs text-slate-300">-</span>
-                                )}
+                                <div className="flex flex-col items-center gap-1">
+                                  {exp.link_drive ? (
+                                    <a href={exp.link_drive} target="_blank" rel="noreferrer" className={`inline-flex p-2 rounded-lg transition-all border ${respBadgeClass}`} title={`Ver Respaldo (${exp.origen_fondos || 'Caja Principal'})`}>
+                                      <FileText className="h-4 w-4" />
+                                    </a>
+                                  ) : (
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${respBadgeClass}`}>Sin arch.</span>
+                                  )}
+                                  <span className="text-[9px] font-bold text-slate-400 truncate max-w-[78px]">{exp.origen_fondos || 'Caja'}</span>
+                                </div>
                               </td>
                               <td className="p-4 text-right">
                                 <div className="flex items-center justify-end gap-1.5">
@@ -2077,7 +2406,8 @@ function App() {
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     )}
@@ -2324,6 +2654,49 @@ function App() {
               >
                 {dialog.type === 'confirm' ? 'Aceptar' : 'Entendido'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Instructivo de Uso y Lógica Matemática v3.0 */}
+      {showGuide && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] overflow-y-auto shadow-2xl border border-slate-200">
+            <div className="sticky top-0 bg-[#0f172a] text-white px-6 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-black tracking-tight">Instructivo de Uso y Lógica Matemática — DealFlow v3.0</h3>
+                <p className="text-xs text-slate-300">Guía rápida de las 6 entradas, Drag & Drop y las 5 Máscaras KPI</p>
+              </div>
+              <button onClick={() => setShowGuide(false)} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-5 text-xs text-slate-700 leading-relaxed">
+              <div>
+                <h4 className="font-black text-slate-900 uppercase tracking-wider mb-2">1. Las 6 Modalidades de Registro</h4>
+                <ul className="space-y-1.5 list-disc pl-5">
+                  <li><strong>Rendición por Boleta:</strong> Gastos menores con boleta física/electrónica. Descuenta 100% de <em>Caja Principal</em>.</li>
+                  <li><strong>Rendición por Factura:</strong> Facturas a E-Voltage SpA (RUT <code>77.170.063-2</code>). Exige <strong>RUT Proveedor obligatorio</strong>, calcula IVA 19% y permite elegir <em>Caja Principal</em>, <em>Casa Comercial</em> o <em>Fondos Mixtos</em>.</li>
+                  <li><strong>Gasto Sin Respaldo:</strong> Solo casos excepcionales (<em>Viáticos</em>, <em>Bonos por Movilización</em> u <em>Otros</em> + justificación). Entra a <em>Bandeja Gerencia</em> sin duplicar descuento en Caja Principal.</li>
+                  <li><strong>Ingreso de Dinero / Saldo Inicial:</strong> Inyecciones de fondos recibidos. Se registran aprobados para no inflar pendientes.</li>
+                  <li><strong>Nota de Crédito:</strong> Saldo a favor en tienda/comercio. Exige <strong>N° Nota de Crédito</strong> y <strong>N° Factura Asociada</strong> obligatorios.</li>
+                </ul>
+              </div>
+              <div>
+                <h4 className="font-black text-slate-900 uppercase tracking-wider mb-2">2. Carga Rápida (Drag & Drop) y Anti-Duplicados</h4>
+                <p>Puedes <strong>arrastrar y soltar</strong> imágenes o PDFs directamente en el recuadro de carga (o usar cámara/carpeta). El sistema bloquea automáticamente facturas o boletas duplicadas por <code>RUT Proveedor + N° Documento</code>.</p>
+              </div>
+              <div>
+                <h4 className="font-black text-slate-900 uppercase tracking-wider mb-2">3. Lógica de las 5 Máscaras KPI Superiores</h4>
+                <ol className="space-y-1.5 list-decimal pl-5">
+                  <li><strong>Fondos por Rendir Global:</strong> <code>Ingresos Recibidos − Total Gastado Caja Principal</code> (muestra saldo neto real y barra % Aprobado/Pendiente).</li>
+                  <li><strong>Fondo Caja Principal:</strong> Solo Boletas y Facturas imputadas a Caja Principal (conciliación directa con KAME ERP).</li>
+                  <li><strong>Casa Comercial:</strong> <code>Notas de Crédito − Gastos Casa Comercial</code>, con desglose por RUT/proveedor. Nunca se descuenta del efectivo.</li>
+                  <li><strong>A Liquidación de Sueldo:</strong> Gastos Sin Respaldo asignados por Gerencia a nómina con mes y estado <code>POR PAGAR</code> / <code>PAGADO</code>.</li>
+                  <li><strong>Fondos Sin Respaldo (Gerencia):</strong> Bandeja ámbar pendiente de resolución (<em>+ Boleta Manual</em> o <em>A Liquidación</em>).</li>
+                </ol>
+              </div>
             </div>
           </div>
         </div>
